@@ -3,15 +3,123 @@ import { env } from '../config/env.js';
 
 let aiClient = null;
 let aiInitialized = false;
+let initializedKey = '';
+
+const DEFAULT_COOLDOWN_MS = 60 * 1000;
+const INVALID_KEY_COOLDOWN_MS = 5 * 60 * 1000;
+
+const aiState = {
+  cooldownUntil: 0,
+  successCount: 0,
+  failureCount: 0,
+  quotaHits: 0,
+  lastSuccessAt: null,
+  lastErrorType: null,
+  lastError: null,
+  lastErrorAt: null,
+};
+
+function sanitizeErrorMessage(msg) {
+  return String(msg || 'Unknown AI error')
+    .replace(/AQ\.[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(/AIza[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .slice(0, 220);
+}
+
+function classifyGeminiError(err) {
+  const status = err?.status || err?.code || null;
+  const rawMsg = String(err?.message || '');
+  const lower = rawMsg.toLowerCase();
+
+  if (
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  ) {
+    // Parse retryDelay if Google returns e.g. "retry in 42s" or `"retryDelay":"45s"`
+    let retryMs = DEFAULT_COOLDOWN_MS;
+    const retryMatch = rawMsg.match(/retry(?:delay)?["'\s:in]+(\d+(?:\.\d+)?)s/i);
+    if (retryMatch) {
+      const secs = Math.min(300, Math.max(15, Math.ceil(Number(retryMatch[1]))));
+      retryMs = secs * 1000;
+    }
+    return {
+      type: 'quota_exceeded',
+      cooldownMs: retryMs,
+      message: 'Gemini free-tier quota or rate limit reached. Temporarily using fallback mode.',
+    };
+  }
+
+  if (status === 401 || status === 403 || lower.includes('api key not valid') || lower.includes('permission_denied')) {
+    return {
+      type: 'auth_error',
+      cooldownMs: INVALID_KEY_COOLDOWN_MS,
+      message: 'Gemini API key was rejected or lacks permission. Check GEMINI_API_KEY in server/.env.',
+    };
+  }
+
+  if (status === 404 || lower.includes('no longer available') || lower.includes('not_found')) {
+    return {
+      type: 'model_not_found',
+      cooldownMs: INVALID_KEY_COOLDOWN_MS,
+      message: `Configured Gemini model "${env.GEMINI_MODEL}" was not found. Update GEMINI_MODEL in server/.env.`,
+    };
+  }
+
+  if (lower.includes('timed out')) {
+    return {
+      type: 'timeout',
+      cooldownMs: 0,
+      message: 'Gemini request timed out. Using fallback response.',
+    };
+  }
+
+  return {
+    type: 'request_failed',
+    cooldownMs: 0,
+    message: sanitizeErrorMessage(rawMsg),
+  };
+}
+
+function recordSuccess() {
+  aiState.successCount += 1;
+  aiState.lastSuccessAt = new Date().toISOString();
+  aiState.cooldownUntil = 0;
+  aiState.lastErrorType = null;
+  aiState.lastError = null;
+  aiState.lastErrorAt = null;
+}
+
+function recordFailure(contextLabel, err) {
+  const info = classifyGeminiError(err);
+  aiState.failureCount += 1;
+  if (info.type === 'quota_exceeded') aiState.quotaHits += 1;
+  aiState.lastErrorType = info.type;
+  aiState.lastError = info.message;
+  aiState.lastErrorAt = new Date().toISOString();
+  if (info.cooldownMs > 0) {
+    aiState.cooldownUntil = Math.max(aiState.cooldownUntil, Date.now() + info.cooldownMs);
+  }
+  console.warn(`[AIService] ${contextLabel} fallback (${info.type}): ${info.message}`);
+  return info;
+}
+
+function isInCooldown() {
+  return aiState.cooldownUntil > Date.now();
+}
 
 function getClient() {
-  if (aiInitialized) return aiClient;
+  const currentKey = (env.GEMINI_API_KEY || '').trim();
+  if (aiInitialized && initializedKey === currentKey) return aiClient;
   aiInitialized = true;
-  if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 0) {
+  initializedKey = currentKey;
+  aiClient = null;
+  if (currentKey.length > 0) {
     try {
-      aiClient = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY.trim() });
+      aiClient = new GoogleGenAI({ apiKey: currentKey });
     } catch (err) {
-      console.warn('[AIService] Failed to initialize Gemini client:', err.message);
+      console.warn('[AIService] Failed to initialize Gemini client:', sanitizeErrorMessage(err.message));
       aiClient = null;
     }
   }
@@ -20,12 +128,75 @@ function getClient() {
 
 export function getAIStatus() {
   const configured = Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 0);
+  const cooldownSecondsRemaining = Math.max(0, Math.ceil((aiState.cooldownUntil - Date.now()) / 1000));
+  const mode = !configured
+    ? 'fallback'
+    : cooldownSecondsRemaining > 0
+    ? 'cooldown'
+    : 'live';
+
   return {
     configured,
     provider: 'Google Gemini (@google/genai)',
     model: env.GEMINI_MODEL,
-    mode: configured ? 'live' : 'fallback',
+    mode,
+    cooldownSecondsRemaining,
+    stats: {
+      successCount: aiState.successCount,
+      failureCount: aiState.failureCount,
+      quotaHits: aiState.quotaHits,
+      lastSuccessAt: aiState.lastSuccessAt,
+      lastErrorType: aiState.lastErrorType,
+      lastError: aiState.lastError,
+      lastErrorAt: aiState.lastErrorAt,
+    },
   };
+}
+
+/**
+ * Active connectivity probe for admins (bypasses cooldown).
+ * Never leaks GEMINI_API_KEY.
+ */
+export async function testGeminiConnection() {
+  const client = getClient();
+  if (!client) {
+    return {
+      ok: false,
+      mode: 'fallback',
+      model: env.GEMINI_MODEL,
+      error: 'GEMINI_API_KEY is not configured in server environment variables.',
+      status: getAIStatus(),
+    };
+  }
+
+  try {
+    const response = await withTimeout(
+      client.models.generateContent({
+        model: env.GEMINI_MODEL,
+        contents: 'Reply with ONLY the word OK.',
+      }),
+      8000
+    );
+    const reply = (response?.text || '').trim();
+    recordSuccess();
+    return {
+      ok: true,
+      mode: 'live',
+      model: env.GEMINI_MODEL,
+      reply,
+      status: getAIStatus(),
+    };
+  } catch (err) {
+    const info = recordFailure('Connectivity test', err);
+    return {
+      ok: false,
+      mode: isInCooldown() ? 'cooldown' : 'fallback',
+      model: env.GEMINI_MODEL,
+      errorType: info.type,
+      error: info.message,
+      status: getAIStatus(),
+    };
+  }
 }
 
 // ---------- Fallback Commentary ----------
@@ -93,7 +264,7 @@ export function generateFallbackCommentary(ball) {
  */
 export async function generateBallCommentary(ball) {
   const client = getClient();
-  if (!client) {
+  if (!client || isInCooldown()) {
     return { text: generateFallbackCommentary(ball), source: 'fallback' };
   }
 
@@ -125,9 +296,10 @@ export async function generateBallCommentary(ball) {
     if (!text) {
       return { text: generateFallbackCommentary(ball), source: 'fallback' };
     }
+    recordSuccess();
     return { text: text.slice(0, 260), source: 'ai' };
   } catch (err) {
-    console.warn('[AIService] Commentary fallback used:', err.message);
+    recordFailure('Commentary', err);
     return { text: generateFallbackCommentary(ball), source: 'fallback' };
   }
 }
@@ -178,7 +350,7 @@ export async function moderateChatMessage(text) {
   }
 
   const client = getClient();
-  if (!client) {
+  if (!client || isInCooldown()) {
     return localCheck;
   }
 
@@ -197,6 +369,7 @@ Message to check: ${JSON.stringify(String(text))}`,
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
+      recordSuccess();
       if (parsed.allowed === false) {
         return {
           allowed: false,
@@ -210,7 +383,7 @@ Message to check: ${JSON.stringify(String(text))}`,
     }
     return localCheck;
   } catch (err) {
-    console.warn('[AIService] Moderation fallback used:', err.message);
+    recordFailure('Moderation', err);
     return localCheck;
   }
 }
@@ -233,8 +406,8 @@ export function buildVerifiedFacts(scoreboard, recentBalls = []) {
     completedOvers.length > 0
       ? completedOvers[completedOvers.length - 1]
       : activeInnings.oversSummary.length > 0
-      ? activeInnings.oversSummary[activeInnings.oversSummary.length - 1]
-      : null;
+        ? activeInnings.oversSummary[activeInnings.oversSummary.length - 1]
+        : null;
 
   const teamTotals = scoreboard.innings
     .filter((i) => i.totalDeliveries > 0 || i.inningsNumber === scoreboard.currentInnings)
@@ -272,32 +445,32 @@ export function buildVerifiedFacts(scoreboard, recentBalls = []) {
     requiredRunRate: scoreboard.requiredRunRate,
     topScorer: scoreboard.topScorer
       ? {
-          name: scoreboard.topScorer.name,
-          team: scoreboard.topScorer.team,
-          runs: scoreboard.topScorer.runs,
-          balls: scoreboard.topScorer.balls,
-          fours: scoreboard.topScorer.fours,
-          sixes: scoreboard.topScorer.sixes,
-          strikeRate: scoreboard.topScorer.strikeRate,
-        }
+        name: scoreboard.topScorer.name,
+        team: scoreboard.topScorer.team,
+        runs: scoreboard.topScorer.runs,
+        balls: scoreboard.topScorer.balls,
+        fours: scoreboard.topScorer.fours,
+        sixes: scoreboard.topScorer.sixes,
+        strikeRate: scoreboard.topScorer.strikeRate,
+      }
       : null,
     mostSixes: scoreboard.mostSixes
       ? {
-          name: scoreboard.mostSixes.name,
-          team: scoreboard.mostSixes.team,
-          sixes: scoreboard.mostSixes.sixes,
-          runs: scoreboard.mostSixes.runs,
-        }
+        name: scoreboard.mostSixes.name,
+        team: scoreboard.mostSixes.team,
+        sixes: scoreboard.mostSixes.sixes,
+        runs: scoreboard.mostSixes.runs,
+      }
       : null,
     bestBowler: scoreboard.bestBowler
       ? {
-          name: scoreboard.bestBowler.name,
-          team: scoreboard.bestBowler.team,
-          wickets: scoreboard.bestBowler.wickets,
-          runsConceded: scoreboard.bestBowler.runsConceded,
-          overs: scoreboard.bestBowler.overs,
-          economy: scoreboard.bestBowler.economy,
-        }
+        name: scoreboard.bestBowler.name,
+        team: scoreboard.bestBowler.team,
+        wickets: scoreboard.bestBowler.wickets,
+        runsConceded: scoreboard.bestBowler.runsConceded,
+        overs: scoreboard.bestBowler.overs,
+        economy: scoreboard.bestBowler.economy,
+      }
       : null,
     currentBatters: scoreboard.currentBatters.map((b) => ({
       name: b.name,
@@ -307,22 +480,22 @@ export function buildVerifiedFacts(scoreboard, recentBalls = []) {
     })),
     currentBowler: scoreboard.currentBowler
       ? {
-          name: scoreboard.currentBowler.name,
-          overs: scoreboard.currentBowler.overs,
-          runsConceded: scoreboard.currentBowler.runsConceded,
-          wickets: scoreboard.currentBowler.wickets,
-          economy: scoreboard.currentBowler.economy,
-        }
+        name: scoreboard.currentBowler.name,
+        overs: scoreboard.currentBowler.overs,
+        runsConceded: scoreboard.currentBowler.runsConceded,
+        wickets: scoreboard.currentBowler.wickets,
+        economy: scoreboard.currentBowler.economy,
+      }
       : null,
     previousOver: previousOver
       ? {
-          over: previousOver.over,
-          bowler: previousOver.bowler,
-          runs: previousOver.runs,
-          wickets: previousOver.wickets,
-          deliveries: previousOver.deliveries.map((d) => d.label),
-          isComplete: previousOver.isComplete,
-        }
+        over: previousOver.over,
+        bowler: previousOver.bowler,
+        runs: previousOver.runs,
+        wickets: previousOver.wickets,
+        deliveries: previousOver.deliveries.map((d) => d.label),
+        isComplete: previousOver.isComplete,
+      }
       : null,
     teamTotals,
     totalBallsRecorded: scoreboard.totalDeliveries,
@@ -441,7 +614,7 @@ export async function answerMatchQuestion(question, scoreboard, recentBalls = []
   const facts = buildVerifiedFacts(scoreboard, recentBalls);
   const client = getClient();
 
-  if (!client) {
+  if (!client || isInCooldown()) {
     return {
       answer: deterministicAnswer(question, facts),
       source: 'deterministic',
@@ -480,6 +653,7 @@ Answer concisely in 1-3 sentences using strictly the verified numbers above. If 
       };
     }
 
+    recordSuccess();
     return {
       answer: text,
       source: 'ai',
@@ -491,7 +665,7 @@ Answer concisely in 1-3 sentences using strictly the verified numbers above. If 
       },
     };
   } catch (err) {
-    console.warn('[AIService] Ask Match fallback used:', err.message);
+    recordFailure('Ask Match', err);
     return {
       answer: deterministicAnswer(question, facts),
       source: 'deterministic',
@@ -529,7 +703,7 @@ export async function generateInningsSummary(scoreboard, inningsNum = 1) {
   const fallbackSummary = `${inn.battingTeam} posted ${inn.totalRuns}/${inn.wickets} in ${inn.overs} overs at a run rate of ${inn.runRate}, including ${inn.extras.total} extras.`;
 
   const client = getClient();
-  if (!client) {
+  if (!client || isInCooldown()) {
     return {
       summary: fallbackSummary,
       highlights: fallbackHighlights.slice(0, 3),
@@ -570,6 +744,7 @@ Data: ${JSON.stringify(context)}`,
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
       if (parsed.summary && Array.isArray(parsed.highlights) && parsed.highlights.length > 0) {
+        recordSuccess();
         return {
           summary: String(parsed.summary),
           highlights: parsed.highlights.slice(0, 3).map(String),
@@ -579,7 +754,7 @@ Data: ${JSON.stringify(context)}`,
     }
     return { summary: fallbackSummary, highlights: fallbackHighlights.slice(0, 3), source: 'deterministic' };
   } catch (err) {
-    console.warn('[AIService] Innings summary fallback used:', err.message);
+    recordFailure('Innings summary', err);
     return { summary: fallbackSummary, highlights: fallbackHighlights.slice(0, 3), source: 'deterministic' };
   }
 }

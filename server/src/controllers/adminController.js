@@ -3,7 +3,7 @@ import { Match } from '../models/Match.js';
 import { Ball } from '../models/Ball.js';
 import { User } from '../models/User.js';
 import { getMatchWithScoreboard } from '../services/matchDataService.js';
-import { getAIStatus } from '../services/aiService.js';
+import { getAIStatus, testGeminiConnection } from '../services/aiService.js';
 
 const simulateSchema = z.object({
   action: z.enum(['start', 'stop', 'reset', 'ball']).default('start'),
@@ -113,6 +113,15 @@ export async function getAdminOverview(req, res, next) {
         timestamp: b.timestamp,
       })),
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function testAdminAI(_req, res, next) {
+  try {
+    const result = await testGeminiConnection();
+    return res.status(result.ok ? 200 : 503).json(result);
   } catch (err) {
     next(err);
   }
